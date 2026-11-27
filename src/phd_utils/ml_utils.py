@@ -1,5 +1,9 @@
+import logging
+logger = logging.getLogger(__name__)
+
 import inspect
 from typing import Literal, Type
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -11,12 +15,20 @@ class SimplePandasDataset(torch.utils.data.Dataset):
     def __init__(self,
                  df: pd.DataFrame,
                  target_col: str,
-                 feature_cols: list[str]
+                 feature_cols: list[str],
+                 supress_multiindex_warning: bool = False
                  ):
         """PyTorch Dataset wrapping a DataFrame. Strict column matching to catch 
         data mismatches early — feature_cols and target_col must cover all columns exactly."""
         # Basic checks
         self._validate_inputs(df, target_col, feature_cols)
+
+        # Check if the DataFrame has a multi-index and raise a error unless suprressed.
+        if isinstance(df.index, pd.MultiIndex):
+            if not supress_multiindex_warning:
+                raise ValueError("DataFrame has a multi-index, which is not supported.")
+            else:
+                logger.warning("DataFrame has a multi-index, and error was suppressed. This may lead to unexpected behavior, and all index information is lost.")
 
         # Convert DataFrame to tensors
         self.X = torch.tensor(df[feature_cols].values, dtype=torch.float32)
@@ -68,65 +80,6 @@ class SimplePandasDataset(torch.utils.data.Dataset):
             raise ValueError("DataFrame is empty")
         if df[feature_cols].isnull().sum().sum() != 0:
             raise ValueError("Feature columns contain NaN values")
-
-
-class SimpleNNModel(torch.nn.Module):
-    def __init__(self,
-                 input_size: int,
-                 output_size: int,
-                 layer_sizes: list[int],
-                 activation: Type[torch.nn.Module],
-                 dropout: float|None
-                 ):
-        """Feedforward regression network. Pass layer_sizes=[] for a direct 
-        linear input-to-output model with no hidden layers."""
-        super(SimpleNNModel, self).__init__()
-        self._validate_input(input_size, output_size, layer_sizes, activation, dropout)
-
-        self.layers = torch.nn.ModuleList()
-        
-        # Combine input, hidden, and output sizes into one list for easier layer creation
-        layer_sizes = [input_size] + layer_sizes + [output_size] 
-
-        for i in range(len(layer_sizes) - 1):
-            self.layers.append(torch.nn.Linear(layer_sizes[i], layer_sizes[i + 1]))
-
-        self.activation = activation()
-        self.squeeze_output = (output_size == 1) # Flag to indicate if output should be squeezed. Squeezing avoids shape mismatch in loss functions
-        
-        if dropout is not None:
-            self.dropout = torch.nn.Dropout(dropout)
-        else:
-            self.dropout = None
-
-    def forward(self, x):
-        for layer in self.layers[:-1]: # Iterate and apply activation through the layers
-            x = layer(x)
-            x = self.activation(x)
-            if self.dropout is not None:
-                x = self.dropout(x)
-
-        x = self.layers[-1](x) # No activation on the output layer for regression
-
-        if self.squeeze_output: # If output is a single value, flatten the output
-            x = x.squeeze(-1)
-
-        return x
-    
-    def _validate_input(self, input_size, output_size, layer_sizes, activation, dropout):
-        if input_size <= 0:
-            raise ValueError("input_size must be a positive integer")
-        if output_size <= 0:
-            raise ValueError("output_size must be a positive integer")
-        if not isinstance(layer_sizes, list):
-            raise TypeError("layer_sizes must be a list of integers")
-        if any(size <= 0 for size in layer_sizes):
-            raise ValueError("All layer sizes must be positive integers")
-        if not inspect.isclass(activation) or not issubclass(activation, torch.nn.Module):
-            raise TypeError("activation must be a subclass of torch.nn.Module")
-        if dropout is not None:
-            if not (0 <= dropout < 1):
-                raise ValueError("dropout must be between 0 and 1, or None for no dropout")
 
 
 
@@ -252,7 +205,7 @@ class DataSplits:
     train: pd.DataFrame
     val: pd.DataFrame
     test: pd.DataFrame
-    method: Literal["date_splitter", "random_splitter"]
+    method: Literal["date_splitter", "random_splitter", 'from_files']
     params: dict = field(default_factory=dict)
     is_scaled: bool = False
 
@@ -268,12 +221,27 @@ class DataSplits:
             print(f"Validation set date range: {self.val.index.min()} to {self.val.index.max()}")
             print(f"Test set date range: {self.test.index.min()} to {self.test.index.max()}")
 
+    @classmethod
+    def load_directly_from_files(cls, train_path: str, val_path: str, test_path: str) -> "DataSplits":
+        """Loads train/val/test splits directly from CSV files. Returns a new DataSplits object with the loaded data."""
+        train = pd.read_parquet(train_path)
+        val = pd.read_parquet(val_path)
+        test = pd.read_parquet(test_path)
+
+        return DataSplits(train=train,
+                          val=val,
+                          test=test,
+                          method="from_files",
+                          params={"train_path": train_path, "val_path": val_path, "test_path": test_path},
+                          is_scaled=False)
+
+
     def fit_and_scale(self, scaler: PandasScaler, target_col: str, feature_cols: list[str], scale_target: bool) -> "DataSplits":
         """Applies a PandasScaler to the train/val/test splits, returning a new DataSplits object with the scaled data."""
         if not isinstance(scaler, PandasScaler):
             raise TypeError("Scaler must be an instance of PandasScaler")
         if self.is_scaled:
-            raise ValueError("Data is already scaled. Scaling again may lead to data leakage. Please check that you are creating a new DataSplits object after scaling:D(It's more safe).")
+            raise ValueError("Data is already scaled. Scaling again may lead to data leakage. Please check that you are creating a new DataSplits object after scaling :D(It's more safe).")
 
         scaler.fit(self.train, target_col=target_col, feature_cols=feature_cols, scale_target=scale_target)
 
@@ -288,6 +256,20 @@ class DataSplits:
                           params=self.params,
                           is_scaled=True)
 
+    def apply_function_to_all_datasets(self, func : Callable[[pd.DataFrame], pd.DataFrame]) -> "DataSplits":
+        """Applies a function to all datasets (train, val, test) and returns a new DataSplits object with the transformed data."""
+        if not callable(func):
+            raise TypeError("func must be a callable function")
+        new_train = func(self.train)
+        new_val = func(self.val)
+        new_test = func(self.test)
+
+        return DataSplits(train=new_train,
+                          val=new_val,
+                          test=new_test,
+                          method=self.method,
+                          params=self.params,
+                          is_scaled=self.is_scaled)
 
 def date_splitter(df: pd.DataFrame, train_end: pd.Timestamp, val_end: pd.Timestamp) -> DataSplits:
     """Splits a DataFrame into train/val/test sets based on date. Assumes the DataFrame has a datetime index."""
@@ -359,8 +341,7 @@ class SplitPandasDatasets:
                         target_col: str,
                         feature_cols: list[str]
                         ) -> "SplitPandasDatasets":
-        if not isinstance(splits, DataSplits):
-            raise TypeError("splits must be an instance of DataSplits")
+        
         return cls(
                    train=SimplePandasDataset(splits.train, target_col=target_col, feature_cols=feature_cols),
                    val=SimplePandasDataset(splits.val, target_col=target_col, feature_cols=feature_cols),
